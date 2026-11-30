@@ -10,8 +10,10 @@ mod collector;
 mod history;
 mod process_control;
 mod process_view;
+mod tracer;
 mod ui;
 mod utils;
+mod vram;
 
 #[cfg(test)]
 mod test_support;
@@ -59,6 +61,17 @@ struct Args {
     /// Disable smaps collection (faster but less detailed)
     #[arg(long)]
     no_smaps: bool,
+
+    /// Opt-in allocation-tracing diagnostic: report eBPF backend
+    /// capabilities and exit. Never collects or fabricates trace data;
+    /// normal monitoring is unaffected.
+    #[arg(long, conflicts_with_all = ["once", "tiny", "export_json", "export_csv", "vram"])]
+    trace_alloc: bool,
+
+    /// Report GPU VRAM provider capabilities and exit. The core collector
+    /// never depends on drivers or vendor tools.
+    #[arg(long, conflicts_with_all = ["once", "tiny", "export_json", "export_csv"])]
+    vram: bool,
 
     /// Show only processes with no shared memory
     #[arg(long)]
@@ -359,6 +372,20 @@ async fn main() -> Result<()> {
             .with_env_filter("ramwise=debug")
             .with_writer(io::stderr)
             .init();
+    }
+
+    // Allocation-tracing diagnostic is standalone: report capabilities
+    // and exit without touching collection or the terminal.
+    if args.trace_alloc {
+        let capabilities = tracer::detect_capabilities(&tracer::DetectionRoots::default());
+        write_stdout_line(&capabilities.report())?;
+        return Ok(());
+    }
+
+    // VRAM capability diagnostic is standalone.
+    if args.vram {
+        write_stdout_line(&vram::report(std::env::var_os("PATH")))?;
+        return Ok(());
     }
 
     let mode = execution_mode(&args);
@@ -800,6 +827,8 @@ mod tests {
             no_smaps: false,
             debug: false,
             theme: "dark".into(),
+            vram: false,
+            trace_alloc: false,
             only_private: false,
             only_shared: false,
             min_pss: 0,
