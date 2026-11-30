@@ -5,6 +5,7 @@
 
 mod analyzer;
 mod app;
+mod categories;
 mod collector;
 mod history;
 mod process_control;
@@ -14,7 +15,7 @@ mod utils;
 #[cfg(test)]
 mod test_support;
 
-use std::io::{self, stdout};
+use std::io::{self, Write, stdout};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -46,8 +47,8 @@ use ui::widgets::{
 #[command(name = "ramwise")]
 #[command(author, version, about, long_about = None)]
 struct Args {
-    /// Update interval in milliseconds
-    #[arg(short, long, default_value = "1000")]
+    /// Update interval in milliseconds (must be positive)
+    #[arg(short, long, default_value = "1000", value_parser = clap::value_parser!(u64).range(1..))]
     interval: u64,
 
     /// Minimum process RSS to display (in MB)
@@ -67,7 +68,8 @@ struct Args {
     theme: String,
 
     /// Print one compact JSON snapshot to stdout and exit (exit 0 on
-    /// success, non-zero when collection fails; diagnostics go to stderr)
+    /// success, non-zero when collection fails; diagnostics go to stderr).
+    /// Combines with --tiny: JSON prints first, then the status line.
     #[arg(long, conflicts_with = "watch")]
     once: bool,
 
@@ -80,6 +82,30 @@ struct Args {
     /// clean interrupt, non-zero when collection fails)
     #[arg(long, requires = "tiny")]
     watch: bool,
+
+    /// Write one versioned JSON snapshot to PATH (`-` for stdout).
+    /// Implies a single collection like --once; refuses to overwrite
+    /// existing files unless --force is given.
+    #[arg(long, value_name = "PATH", conflicts_with = "watch")]
+    export_json: Option<std::path::PathBuf>,
+
+    /// Write one CSV snapshot to PATH (`-` for stdout) with the same
+    /// single-collection and overwrite semantics as --export-json.
+    #[arg(long, value_name = "PATH", conflicts_with = "watch")]
+    export_csv: Option<std::path::PathBuf>,
+
+    /// Allow exports to overwrite existing files.
+    #[arg(long)]
+    force: bool,
+
+    /// Include expensive region details in exports (adds a regions_json
+    /// column to CSV).
+    #[arg(long)]
+    export_details: bool,
+
+    /// Insert the capture timestamp before the output file extension.
+    #[arg(long)]
+    export_timestamped: bool,
 }
 
 /// How the process executes. Only [`ExecutionMode::Tui`] may initialize the
@@ -109,19 +135,179 @@ fn execution_mode(args: &Args) -> ExecutionMode {
 fn build_collector(args: &Args) -> Collector {
     Collector::new()
         .with_interval(Duration::from_millis(args.interval))
-        .with_min_rss(args.min_rss * 1024 * 1024)
+        .with_min_rss(args.min_rss.saturating_mul(1024 * 1024))
         .with_smaps(!args.no_smaps)
+        .with_regions(
+            args.export_details && (args.export_json.is_some() || args.export_csv.is_some()),
+        )
+}
+
+/// File exports requested on the command line. Any export implies a single
+/// collection like `--once`; `--tiny` additionally prints the status line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RequestedExports {
+    json: Option<std::path::PathBuf>,
+    csv: Option<std::path::PathBuf>,
+    force: bool,
+    details: bool,
+    timestamped: bool,
+}
+
+fn requested_exports(args: &Args) -> Option<RequestedExports> {
+    if args.export_json.is_none() && args.export_csv.is_none() {
+        return None;
+    }
+    Some(RequestedExports {
+        json: args.export_json.clone(),
+        csv: args.export_csv.clone(),
+        force: args.force,
+        details: args.export_details,
+        timestamped: args.export_timestamped,
+    })
+}
+
+/// Write every requested export. File confirmations go to stderr so stdout
+/// stays pure data when a `-` target is used.
+fn run_exports(export: &collector::ExportSnapshot, exports: &RequestedExports) -> Result<()> {
+    let json_path = exports
+        .json
+        .as_ref()
+        .map(|path| export_path(path, export.captured_at_unix_ms, exports.timestamped))
+        .transpose()?;
+    let csv_path = exports
+        .csv
+        .as_ref()
+        .map(|path| export_path(path, export.captured_at_unix_ms, exports.timestamped))
+        .transpose()?;
+    if let (Some(json), Some(csv)) = (&json_path, &csv_path)
+        && same_export_target(json, csv)?
+    {
+        anyhow::bail!("JSON and CSV exports must use different paths");
+    }
+
+    fn same_export_target(left: &std::path::Path, right: &std::path::Path) -> Result<bool> {
+        if left.as_os_str() == "-" || right.as_os_str() == "-" {
+            return Ok(left.as_os_str() == right.as_os_str());
+        }
+        if left.exists() && right.exists() {
+            let left_metadata = std::fs::metadata(left)?;
+            let right_metadata = std::fs::metadata(right)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                return Ok(left_metadata.dev() == right_metadata.dev()
+                    && left_metadata.ino() == right_metadata.ino());
+            }
+            #[cfg(not(unix))]
+            {
+                return Ok(std::fs::canonicalize(left)? == std::fs::canonicalize(right)?);
+            }
+        }
+        let normalize = |path: &std::path::Path| -> Result<std::path::PathBuf> {
+            let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+            Ok(std::fs::canonicalize(parent)?
+                .join(path.file_name().context("export path must name a file")?))
+        };
+        Ok(normalize(left)? == normalize(right)?)
+    }
+    let has_stdout = [&json_path, &csv_path]
+        .into_iter()
+        .flatten()
+        .any(|path| path.as_os_str() == "-");
+    let has_file = [&json_path, &csv_path]
+        .into_iter()
+        .flatten()
+        .any(|path| path.as_os_str() != "-");
+    if has_stdout && has_file {
+        anyhow::bail!("stdout exports cannot be combined with file exports");
+    }
+    let json_text = json_path
+        .as_ref()
+        .map(|_| collector::render_json(export))
+        .transpose()?;
+    let csv_text = csv_path
+        .as_ref()
+        .map(|_| collector::render_csv(export, exports.details))
+        .transpose()?;
+    if !exports.force {
+        for path in [&json_path, &csv_path].into_iter().flatten() {
+            if path.as_os_str() != "-" && path.exists() {
+                anyhow::bail!("refusing to overwrite existing file {}", path.display());
+            }
+        }
+    } else {
+        for path in [&json_path, &csv_path].into_iter().flatten() {
+            if path.as_os_str() != "-" && path.exists() && !path.is_file() {
+                anyhow::bail!(
+                    "refusing to replace non-file export target {}",
+                    path.display()
+                );
+            }
+        }
+    }
+    let file_targets = [
+        json_path
+            .as_ref()
+            .zip(json_text.as_ref())
+            .filter(|(path, _)| path.as_os_str() != "-"),
+        csv_path
+            .as_ref()
+            .zip(csv_text.as_ref())
+            .filter(|(path, _)| path.as_os_str() != "-"),
+    ];
+    let file_targets: Vec<_> = file_targets.into_iter().flatten().collect();
+    collector::write_targets(
+        &file_targets
+            .iter()
+            .map(|(path, text)| (path.as_path(), text.as_str()))
+            .collect::<Vec<_>>(),
+        exports.force,
+    )?;
+    if let (Some(path), Some(text)) = (&json_path, &json_text) {
+        if path.as_os_str() == "-" {
+            collector::write_target(path, text, exports.force)?;
+        }
+        if path.as_os_str() != "-" {
+            eprintln!("exported JSON snapshot to {}", path.display());
+        }
+    }
+    if let (Some(path), Some(text)) = (&csv_path, &csv_text) {
+        if path.as_os_str() == "-" {
+            collector::write_target(path, text, exports.force)?;
+        }
+        if path.as_os_str() != "-" {
+            eprintln!("exported CSV snapshot to {}", path.display());
+        }
+    }
+    Ok(())
+}
+
+fn export_path(
+    path: &std::path::Path,
+    timestamp: u64,
+    timestamped: bool,
+) -> Result<std::path::PathBuf> {
+    if !timestamped || path.as_os_str() == "-" {
+        return Ok(path.to_path_buf());
+    }
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let stem = path
+        .file_stem()
+        .context("timestamped export path must name a file")?
+        .to_string_lossy();
+    let extension = path.extension().map(|value| value.to_string_lossy());
+    let name = match extension {
+        Some(extension) => format!("{stem}-{timestamp}.{extension}"),
+        None => format!("{stem}-{timestamp}"),
+    };
+    Ok(parent.join(name))
 }
 
 /// Serialize one snapshot to the versioned export contract for `--once`.
 /// The payload is compact JSON on stdout; failures are `Err` so the process
 /// exits non-zero with the cause on stderr.
 fn snapshot_to_json(snapshot: &collector::MemorySnapshot) -> Result<String> {
-    let export = snapshot.to_export();
-    export
-        .validate()
-        .map_err(|message| anyhow::anyhow!("{message}"))?;
-    serde_json::to_string(&export).context("Failed to serialize snapshot")
+    collector::render_json(&snapshot.to_export())
 }
 
 /// Render the one-line status summary for `--tiny`.
@@ -162,36 +348,148 @@ async fn main() -> Result<()> {
             .init();
     }
 
-    match execution_mode(&args) {
-        ExecutionMode::Tui => run_tui(&args).await,
+    let mode = execution_mode(&args);
+    let exports = requested_exports(&args);
+    if mode == ExecutionMode::Tui && exports.is_none() {
+        return run_tui(&args).await;
+    }
+    check_stdout_payloads(&args)?;
+    if mode == ExecutionMode::TinyWatch {
+        return run_tiny_watch(&args).await;
+    }
+    if args.export_details && args.no_smaps {
+        eprintln!(
+            "warning: --export-details has no effect with --no-smaps (region detail unavailable)"
+        );
+    }
+    // Single-shot data path. Requesting an export implies one collection
+    // like --once; --tiny additionally prints the status line.
+    let mut collector = build_collector(&args);
+    let snapshot = collector.collect_snapshot()?;
+    let export = snapshot.to_export();
+    if let Some(exports) = &exports {
+        run_exports(&export, exports)?;
+    }
+    match mode {
+        ExecutionMode::Tui => Ok(()),
         ExecutionMode::Once => {
-            let mut collector = build_collector(&args);
-            let snapshot = collector.collect_snapshot()?;
-            println!("{}", snapshot_to_json(&snapshot)?);
+            // Explicit --once always prints; bare --export-* writes files only.
+            write_stdout_line(&collector::render_json(&export)?)?;
             Ok(())
         }
         ExecutionMode::TinyOnce => {
-            let mut collector = build_collector(&args);
-            let snapshot = collector.collect_snapshot()?;
-            println!("{}", render_tiny_line(&snapshot.system));
+            // Explicit --once composes: JSON payload first (pipelines read
+            // it with head -1), then the status line.
+            if args.once && !write_stdout_line(&snapshot_to_json(&snapshot)?)? {
+                return Ok(());
+            }
+            write_stdout_line(&render_tiny_line(&snapshot.system))?;
             Ok(())
         }
-        ExecutionMode::TinyWatch => run_tiny_watch(&args).await,
+        ExecutionMode::TinyWatch => unreachable!("watch mode returned before single collection"),
     }
 }
 
-/// Print the tiny line every interval until interrupted. A clean Ctrl-C ends
-/// with exit 0; a collection failure ends non-zero with the cause on stderr.
+/// At most one stdout data payload, so pipelines stay unambiguous.
+/// The single exception is the documented `--once --tiny` dual output
+/// (JSON first, then the status line); every other combination of stdout
+/// producers (JSON print, tiny line, `-` export targets) fails fast.
+fn check_stdout_payloads(args: &Args) -> Result<()> {
+    let mut payloads = 0;
+    if args.once {
+        payloads += 1;
+    }
+    if args.tiny && !args.watch {
+        payloads += 1;
+    }
+    for target in [args.export_json.as_ref(), args.export_csv.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        if target.as_os_str() == "-" {
+            payloads += 1;
+        }
+    }
+    let documented_dual = args.once && args.tiny && !args.watch && payloads == 2;
+    if payloads > 1 && !documented_dual {
+        anyhow::bail!(
+            "multiple stdout payloads requested; write exports to files or request a single output"
+        );
+    }
+    Ok(())
+}
+
+/// Write one line to stdout without panicking when a downstream consumer exits.
+/// Broken pipes are reported as a clean termination for CLI pipelines.
+fn write_stdout_line(line: &str) -> Result<bool> {
+    let mut stdout = io::stdout().lock();
+    match writeln!(stdout, "{line}") {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(false),
+        Err(error) => Err(error).context("Failed to write stdout"),
+    }
+}
+
+/// Flush stdout so piped consumers see each line immediately.
+fn flush_stdout() -> Result<bool> {
+    match io::stdout().flush() {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(false),
+        Err(error) => Err(error).context("Failed to flush stdout"),
+    }
+}
+
+/// Print the tiny line every interval until interrupted (SIGINT or
+/// SIGTERM). A clean interrupt ends with exit 0; a collection failure ends
+/// non-zero with the cause on stderr.
+#[cfg(unix)]
 async fn run_tiny_watch(args: &Args) -> Result<()> {
     let mut collector = build_collector(args);
     let mut ticker = tokio::time::interval(Duration::from_millis(args.interval));
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .context("Failed to register SIGINT handler")?;
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .context("Failed to register SIGTERM handler")?;
     loop {
         tokio::select! {
             _ = ticker.tick() => {
                 let snapshot = collector.collect_snapshot()?;
-                println!("{}", render_tiny_line(&snapshot.system));
+                if !write_stdout_line(&render_tiny_line(&snapshot.system))? {
+                    return Ok(());
+                }
+                if !flush_stdout()? {
+                    return Ok(());
+                }
             }
-            result = tokio::signal::ctrl_c() => {
+            _ = interrupt.recv() => {
+                return Ok(());
+            }
+            _ = terminate.recv() => {
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Keep watch mode available on platforms without Unix signal streams.
+#[cfg(not(unix))]
+async fn run_tiny_watch(args: &Args) -> Result<()> {
+    let mut collector = build_collector(args);
+    let mut ticker = tokio::time::interval(Duration::from_millis(args.interval));
+    let interrupt = tokio::signal::ctrl_c();
+    tokio::pin!(interrupt);
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {
+                let snapshot = collector.collect_snapshot()?;
+                if !write_stdout_line(&render_tiny_line(&snapshot.system))? {
+                    return Ok(());
+                }
+                if !flush_stdout()? {
+                    return Ok(());
+                }
+            }
+            result = &mut interrupt => {
                 result.context("Failed to listen for interrupt")?;
                 return Ok(());
             }
@@ -484,6 +782,11 @@ mod tests {
             tiny,
             once,
             watch,
+            export_json: None,
+            export_csv: None,
+            force: false,
+            export_details: false,
+            export_timestamped: false,
         }
     }
 
@@ -509,6 +812,11 @@ mod tests {
             execution_mode(&args_with(true, false, true)),
             ExecutionMode::TinyWatch
         );
+        // Clap rejects --once --watch, but the dispatcher stays total:
+        // watch wins deterministically if both ever arrive.
+        let mut both = args_with(true, true, false);
+        both.watch = true;
+        assert_eq!(execution_mode(&both), ExecutionMode::TinyWatch);
     }
 
     #[test]
@@ -538,6 +846,19 @@ mod tests {
         let plain = args_with(false, true, false);
         let mut collector = build_collector(&plain);
         assert!(collector.collect_snapshot().is_ok());
+
+        // --no-smaps disables detailed PSS/USS collection end to end.
+        let bare = Args {
+            no_smaps: true,
+            min_rss: 0,
+            ..args_with(false, true, false)
+        };
+        let mut collector = build_collector(&bare);
+        let snapshot = collector.collect_snapshot().unwrap();
+        assert!(
+            snapshot.processes.iter().all(|p| p.pss == 0 && p.uss == 0),
+            "smaps details must stay off with --no-smaps"
+        );
     }
 
     #[test]
@@ -580,5 +901,40 @@ mod tests {
         assert!(value["schema_version"].is_number());
         assert!(value["system"]["total_bytes"].is_number());
         assert!(value["processes"].is_array());
+    }
+
+    #[test]
+    fn export_request_mapping_is_explicit() {
+        assert_eq!(requested_exports(&args_with(false, false, false)), None);
+        let mut args = args_with(false, true, false);
+        args.export_json = Some(std::path::PathBuf::from("snap.json"));
+        args.export_csv = Some(std::path::PathBuf::from("-"));
+        args.force = true;
+        args.export_details = true;
+        assert_eq!(
+            requested_exports(&args),
+            Some(RequestedExports {
+                json: Some(std::path::PathBuf::from("snap.json")),
+                csv: Some(std::path::PathBuf::from("-")),
+                force: true,
+                details: true,
+                timestamped: false,
+            })
+        );
+    }
+
+    #[test]
+    fn stdout_payload_rule_allows_only_the_documented_dual() {
+        assert!(check_stdout_payloads(&args_with(false, true, false)).is_ok());
+        assert!(check_stdout_payloads(&args_with(true, false, false)).is_ok());
+        // --once --tiny is the documented dual output.
+        let mut dual = args_with(true, true, false);
+        assert!(check_stdout_payloads(&dual).is_ok());
+        // A second stdout producer on top refuses fast.
+        dual.export_csv = Some(std::path::PathBuf::from("-"));
+        assert!(check_stdout_payloads(&dual).is_err());
+        let mut mixed = args_with(false, true, false);
+        mixed.export_json = Some(std::path::PathBuf::from("-"));
+        assert!(check_stdout_payloads(&mixed).is_err());
     }
 }

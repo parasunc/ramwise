@@ -1,7 +1,7 @@
 //! Procfs-based memory data collector
 
 use anyhow::{Context, Result};
-use procfs::process::all_processes;
+use procfs::process::{MMapPath, all_processes};
 use procfs::{Current, Meminfo};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -12,7 +12,7 @@ use super::system_inputs::{
     PRESSURE_MEMORY_PATH, TimedSample, VMSTAT_PATH, read_memory_pressure, read_vmstat_sample,
     swap_rates,
 };
-use super::types::{MemorySnapshot, ProcessMemory, SystemMemory};
+use super::types::{MemoryRegion, MemorySnapshot, ProcessMemory, RegionMemory, SystemMemory};
 
 /// Memory data collector that reads from /proc
 pub struct Collector {
@@ -20,6 +20,8 @@ pub struct Collector {
     interval: Duration,
     /// Whether to collect detailed smaps data (slower but more accurate)
     collect_smaps: bool,
+    /// Whether to collect per-mapping details for export.
+    collect_regions: bool,
     /// Minimum RSS to include a process (filter out tiny processes) - in bytes
     min_rss_bytes: u64,
     /// Previous vmstat reading for sample-to-sample swap rates; `None` until
@@ -37,6 +39,7 @@ impl Collector {
         Self {
             interval: Duration::from_secs(1),
             collect_smaps: true,
+            collect_regions: false,
             min_rss_bytes: 1024 * 1024, // 1 MB minimum
             prev_vmstat: None,
             vmstat_path: PathBuf::from(VMSTAT_PATH),
@@ -53,6 +56,12 @@ impl Collector {
     /// Set whether to collect smaps data
     pub fn with_smaps(mut self, collect: bool) -> Self {
         self.collect_smaps = collect;
+        self
+    }
+
+    /// Set whether to collect per-mapping details.
+    pub fn with_regions(mut self, collect: bool) -> Self {
+        self.collect_regions = collect;
         self
     }
 
@@ -85,7 +94,7 @@ impl Collector {
     ///
     /// `/proc/meminfo` is required: without it there is no snapshot. The
     /// vmstat and pressure inputs are best-effort instead — a missing file
-    /// leaves cumulative counters at zero, rates at unknown, and pressure
+    /// leaves cumulative counters and rates unknown, and pressure
     /// averages absent, which the export contract marks as explicit
     /// capability gaps.
     fn collect_system_memory(&mut self) -> Result<SystemMemory> {
@@ -126,7 +135,10 @@ impl Collector {
     /// against the previous reading, and store the new baseline.
     /// Separated from meminfo so tests drive it with fixture paths and
     /// explicit timestamps, without depending on live /proc/meminfo.
-    fn update_swap_tracking(&mut self, now: Instant) -> (u64, u64, Option<f64>, Option<f64>) {
+    fn update_swap_tracking(
+        &mut self,
+        now: Instant,
+    ) -> (Option<u64>, Option<u64>, Option<f64>, Option<f64>) {
         let current = read_vmstat_sample(&self.vmstat_path)
             .ok()
             .map(|sample| TimedSample { sample, at: now });
@@ -142,7 +154,7 @@ impl Collector {
                 rates.map(|rates| rates.in_per_sec),
                 rates.map(|rates| rates.out_per_sec),
             ),
-            None => (0, 0, None, None),
+            None => (None, None, None, None),
         }
     }
 
@@ -251,6 +263,45 @@ impl Collector {
                     process.private = private_clean + private_dirty;
                 }
             }
+            if self.collect_regions
+                && self.collect_smaps
+                && let Ok(smaps) = proc.smaps()
+            {
+                process.regions = Some(
+                    smaps
+                        .0
+                        .into_iter()
+                        .map(|region| {
+                            let path = region.pathname;
+                            let region_type = match &path {
+                                MMapPath::Heap => Some(MemoryRegion::Heap),
+                                MMapPath::Stack | MMapPath::TStack(_) => Some(MemoryRegion::Stack),
+                                MMapPath::Vdso => Some(MemoryRegion::Vdso),
+                                MMapPath::Anonymous => Some(MemoryRegion::Anonymous),
+                                MMapPath::Path(_) => Some(MemoryRegion::MappedFile),
+                                _ => Some(MemoryRegion::Other),
+                            };
+                            let ext = region.extension.map;
+                            RegionMemory {
+                                region_type,
+                                path: match path {
+                                    MMapPath::Path(path) => {
+                                        Some(path.to_string_lossy().into_owned())
+                                    }
+                                    _ => None,
+                                },
+                                size: region.address.1.saturating_sub(region.address.0),
+                                rss: ext.get("Rss").copied().unwrap_or(0),
+                                pss: ext.get("Pss").copied().unwrap_or(0),
+                                shared_clean: ext.get("Shared_Clean").copied().unwrap_or(0),
+                                shared_dirty: ext.get("Shared_Dirty").copied().unwrap_or(0),
+                                private_clean: ext.get("Private_Clean").copied().unwrap_or(0),
+                                private_dirty: ext.get("Private_Dirty").copied().unwrap_or(0),
+                            }
+                        })
+                        .collect(),
+                );
+            }
 
             processes.push(process);
         }
@@ -354,8 +405,8 @@ mod tests {
         collector.vmstat_path = vmstat;
         collector.pressure_path = pressure;
         let snapshot = collector.collect_snapshot().unwrap();
-        assert_eq!(snapshot.system.swap_in_pages, 1200);
-        assert_eq!(snapshot.system.swap_out_pages, 3400);
+        assert_eq!(snapshot.system.swap_in_pages, Some(1200));
+        assert_eq!(snapshot.system.swap_out_pages, Some(3400));
         assert_eq!(snapshot.system.swap_in_rate, None);
         assert_eq!(snapshot.system.pressure.some_avg10, Some(1.25));
         assert_eq!(snapshot.system.pressure.full_avg300, Some(0.02));
@@ -371,7 +422,7 @@ mod tests {
         collector.pressure_path = PathBuf::from("/nonexistent-ramwise-fixture/pressure");
         let start = Instant::now();
         let (in_pages, out_pages, in_rate, out_rate) = collector.update_swap_tracking(start);
-        assert_eq!((in_pages, out_pages), (1000, 2000));
+        assert_eq!((in_pages, out_pages), (Some(1000), Some(2000)));
         assert_eq!((in_rate, out_rate), (None, None));
 
         std::fs::write(&vmstat, "pswpin 1100\npswpout 2200\n").unwrap();
@@ -389,7 +440,7 @@ mod tests {
         collector.vmstat_path = missing.join("vmstat");
         collector.pressure_path = missing.join("pressure");
         let snapshot = collector.collect_snapshot().unwrap();
-        assert_eq!(snapshot.system.swap_in_pages, 0);
+        assert_eq!(snapshot.system.swap_in_pages, None);
         assert_eq!(snapshot.system.swap_in_rate, None);
         assert!(!snapshot.system.pressure.is_available());
     }
