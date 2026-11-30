@@ -34,7 +34,7 @@ explicit in the exported capability map.
 
 ```bash
 # Clone the repository
-git clone https://github.com/Duckaet/ramwise
+git clone https://github.com/parasunc/ramwise
 cd ramwise
 
 # Build release binary
