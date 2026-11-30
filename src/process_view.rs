@@ -266,8 +266,7 @@ mod tests {
     fn deep_chains_terminate_with_all_processes() {
         // Iterative traversal: depth is bounded only by the chain, never
         // by the call stack. 2000 links prove termination cheaply.
-        let mut processes: Vec<ProcessMemory> =
-            (0..2_000).map(|i| proc(i, i - 1, 10)).collect();
+        let mut processes: Vec<ProcessMemory> = (0..2_000).map(|i| proc(i, i - 1, 10)).collect();
         processes[0].ppid = 0;
         order_as_tree(&mut processes);
         assert_eq!(processes.len(), 2_000);
