@@ -12,6 +12,7 @@ mod process_control;
 mod process_view;
 mod ui;
 mod utils;
+mod vram;
 
 #[cfg(test)]
 mod test_support;
@@ -59,6 +60,11 @@ struct Args {
     /// Disable smaps collection (faster but less detailed)
     #[arg(long)]
     no_smaps: bool,
+
+    /// Report GPU VRAM provider capabilities and exit. The core collector
+    /// never depends on drivers or vendor tools.
+    #[arg(long, conflicts_with_all = ["once", "tiny", "export_json", "export_csv"])]
+    vram: bool,
 
     /// Show only processes with no shared memory
     #[arg(long)]
@@ -359,6 +365,12 @@ async fn main() -> Result<()> {
             .with_env_filter("ramwise=debug")
             .with_writer(io::stderr)
             .init();
+    }
+
+    // VRAM capability diagnostic is standalone.
+    if args.vram {
+        write_stdout_line(&vram::report(std::env::var_os("PATH")))?;
+        return Ok(());
     }
 
     let mode = execution_mode(&args);
@@ -800,6 +812,7 @@ mod tests {
             no_smaps: false,
             debug: false,
             theme: "dark".into(),
+            vram: false,
             only_private: false,
             only_shared: false,
             min_pss: 0,
