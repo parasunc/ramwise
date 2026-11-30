@@ -1,5 +1,6 @@
 # Next
 
+- Compare same-host snapshots and report memory changes with process identity checks.
 - Prepare the v0.2.0 GitHub release and update repository links.
 - Add an opt-in report for allocation-tracing capabilities and prerequisites.
 - Add an opt-in VRAM provider capability report.

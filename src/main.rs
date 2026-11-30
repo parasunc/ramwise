@@ -7,6 +7,7 @@ mod analyzer;
 mod app;
 mod categories;
 mod collector;
+mod compare;
 mod history;
 mod process_control;
 mod process_view;
@@ -132,6 +133,27 @@ struct Args {
     /// Insert the capture timestamp before the output file extension.
     #[arg(long)]
     export_timestamped: bool,
+
+    /// Compare two exported JSON snapshots from the same host and boot.
+    #[arg(long, num_args = 2, value_names = ["OLD", "NEW"],
+        conflicts_with_all = ["once", "tiny", "export_json", "export_csv", "trace_alloc", "vram"])]
+    compare: Option<Vec<std::path::PathBuf>>,
+
+    /// Diff output format for --compare.
+    #[arg(long, value_enum, default_value = "human")]
+    compare_format: CompareFormat,
+
+    /// Only report changed processes moving at least this much RSS (in MB).
+    #[arg(long, default_value = "0")]
+    compare_min_delta_mb: u64,
+}
+
+/// Diff output format for `--compare`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum CompareFormat {
+    Human,
+    Json,
+    Csv,
 }
 
 /// How the process executes. Only [`ExecutionMode::Tui`] may initialize the
@@ -388,6 +410,15 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    // Snapshot comparison is standalone: it never enters the TUI or the
+    // single-shot collection path.
+    if let Some(paths) = &args.compare {
+        let [old_path, new_path] = paths.as_slice() else {
+            anyhow::bail!("--compare needs exactly two snapshot paths");
+        };
+        return run_compare(old_path, new_path, args.compare_format, &args);
+    }
+
     let mode = execution_mode(&args);
     let exports = requested_exports(&args);
     if mode == ExecutionMode::Tui && exports.is_none() {
@@ -430,6 +461,30 @@ async fn main() -> Result<()> {
     }
 }
 
+/// Compare two exported snapshots and print the diff to stdout.
+/// Schema mismatches and unreadable inputs fail non-zero with the cause.
+fn run_compare(
+    old_path: &std::path::Path,
+    new_path: &std::path::Path,
+    format: CompareFormat,
+    args: &Args,
+) -> Result<()> {
+    let old = compare::load_snapshot(old_path)?;
+    let new = compare::load_snapshot(new_path)?;
+    let options = compare::CompareOptions {
+        min_delta_bytes: args.compare_min_delta_mb.saturating_mul(1024 * 1024),
+    };
+    let diff = compare::compare_snapshots(&old, &new, options)
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let output = match format {
+        CompareFormat::Human => compare::render_human(&diff),
+        CompareFormat::Json => format!("{}\n", compare::render_json(&diff)?),
+        CompareFormat::Csv => compare::render_csv(&diff),
+    };
+    write_stdout(format_args!("{output}"))?;
+    Ok(())
+}
+
 /// At most one stdout data payload, so pipelines stay unambiguous.
 /// The single exception is the documented `--once --tiny` dual output
 /// (JSON first, then the status line); every other combination of stdout
@@ -462,8 +517,11 @@ fn check_stdout_payloads(args: &Args) -> Result<()> {
 /// Write one line to stdout without panicking when a downstream consumer exits.
 /// Broken pipes are reported as a clean termination for CLI pipelines.
 fn write_stdout_line(line: &str) -> Result<bool> {
-    let mut stdout = io::stdout().lock();
-    match writeln!(stdout, "{line}") {
+    write_stdout(format_args!("{line}\n"))
+}
+
+fn write_stdout(output: std::fmt::Arguments<'_>) -> Result<bool> {
+    match io::stdout().lock().write_fmt(output) {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(false),
         Err(error) => Err(error).context("Failed to write stdout"),
@@ -840,6 +898,9 @@ mod tests {
             force: false,
             export_details: false,
             export_timestamped: false,
+            compare: None,
+            compare_format: CompareFormat::Human,
+            compare_min_delta_mb: 0,
         }
     }
 
