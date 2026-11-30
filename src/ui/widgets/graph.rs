@@ -76,17 +76,21 @@ impl<'a> Widget for GraphWidget<'a> {
                 false,
             )
         };
-        if trend.is_empty() {
+        let Some((latest, _)) = trend.last() else {
             render_empty(area, buf, self.theme, self.focused, "Collecting data…");
             return;
-        }
+        };
 
-        // Convert to chart data points (x = bucket index, y = bytes)
         let data: Vec<(f64, f64)> = trend
             .iter()
-            .enumerate()
-            .map(|(i, (_, bytes))| (i as f64, *bytes as f64))
+            .map(|(time, bytes)| {
+                (
+                    -latest.saturating_duration_since(*time).as_secs_f64(),
+                    *bytes as f64,
+                )
+            })
             .collect();
+        let span = -data[0].0;
 
         let max_bytes = trend.iter().map(|(_, b)| *b).max().unwrap_or(1) as f64;
         let min_bytes = trend.iter().map(|(_, b)| *b).min().unwrap_or(0) as f64;
@@ -116,8 +120,6 @@ impl<'a> Widget for GraphWidget<'a> {
             self.theme.secondary
         };
 
-        let x_max = data.len().saturating_sub(1) as f64;
-
         let datasets = vec![
             Dataset::default()
                 .name("Memory")
@@ -127,14 +129,14 @@ impl<'a> Widget for GraphWidget<'a> {
                 .data(&data),
         ];
 
-        // Modern time labels: the window behind the view, not the bucket
-        // count (downsampling would otherwise mislabel the axis).
+        let start_label = if span > 0.0 {
+            format!("-{span:.1}s")
+        } else {
+            String::new()
+        };
         let x_labels = vec![
-            Span::styled(
-                format!("-{}s", CHART_WINDOW.as_secs()),
-                Style::default().fg(self.theme.fg_muted),
-            ),
-            Span::styled("now", Style::default().fg(self.theme.fg_dim)),
+            Span::styled(start_label, Style::default().fg(self.theme.fg_muted)),
+            Span::styled("latest", Style::default().fg(self.theme.fg_dim)),
         ];
 
         // Modern title with compact sparkline and flat/unknown legend.
@@ -173,7 +175,7 @@ impl<'a> Widget for GraphWidget<'a> {
             .x_axis(
                 Axis::default()
                     .style(Style::default().fg(self.theme.border_subtle))
-                    .bounds([0.0, x_max])
+                    .bounds([-span.max(0.001), 0.0])
                     .labels(x_labels),
             )
             .y_axis(
@@ -269,6 +271,8 @@ mod tests {
         GraphWidget::new(&buffer, &theme).render(area, &mut buf);
         let text = buffer_text(&buf);
         assert!(text.contains("System Memory"));
+        assert!(text.contains("-39.0s"));
+        assert!(text.contains("latest"));
         assert!(!text.contains("Collecting"));
     }
 
