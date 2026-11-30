@@ -7,7 +7,7 @@
 //! warning stating that limitation. Snapshots with different schema versions
 //! are rejected before any comparison.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -81,7 +81,27 @@ fn process_ref(process: &ExportProcessMemory) -> ProcessRef {
     }
 }
 
-/// Compare two snapshots. Fails on schema mismatch before touching data.
+fn process_delta(
+    old: &ExportProcessMemory,
+    new: &ExportProcessMemory,
+    options: CompareOptions,
+) -> Option<ProcessDelta> {
+    let delta = ProcessDelta {
+        pid: new.pid,
+        name: new.name.clone(),
+        rss_delta_bytes: delta_bytes(new.rss_bytes, old.rss_bytes),
+        pss_delta_bytes: delta_bytes(new.pss_bytes, old.pss_bytes),
+        private_delta_bytes: delta_bytes(new.private_bytes, old.private_bytes),
+        swap_delta_bytes: delta_bytes(new.swap_bytes, old.swap_bytes),
+    };
+    let moved = delta.rss_delta_bytes != 0
+        || delta.pss_delta_bytes != 0
+        || delta.private_delta_bytes != 0
+        || delta.swap_delta_bytes != 0;
+    (moved && delta.rss_delta_bytes.unsigned_abs() >= options.min_delta_bytes).then_some(delta)
+}
+
+/// Compare two snapshots from the same system and boot. Reject mismatched schemas.
 pub fn compare_snapshots(
     old: &ExportSnapshot,
     new: &ExportSnapshot,
@@ -107,87 +127,48 @@ pub fn compare_snapshots(
     let mut removed = Vec::new();
     let mut changed = Vec::new();
 
-    let old_keys: BTreeSet<(i32, u64)> = old_index.keys().copied().collect();
-    let new_keys: BTreeSet<(i32, u64)> = new_index.keys().copied().collect();
+    let mut unmatched: BTreeMap<i32, (Vec<_>, Vec<_>)> = BTreeMap::new();
+    for (key, old_process) in &old_index {
+        if let Some(new_process) = new_index.get(key) {
+            if key.1 == 0 {
+                warnings.push(format!(
+                    "pid {} matched by PID only (start time unknown on both sides)",
+                    key.0
+                ));
+            }
+            changed.extend(process_delta(old_process, new_process, options));
+        } else {
+            unmatched.entry(key.0).or_default().0.push(*old_process);
+        }
+    }
+    for (key, new_process) in &new_index {
+        if !old_index.contains_key(key) {
+            unmatched.entry(key.0).or_default().1.push(*new_process);
+        }
+    }
 
-    for key in old_keys.difference(&new_keys) {
-        let old_process = &old_index[key];
-        // Same PID with a different KNOWN start time on the new side means
-        // the PID was reused: removal plus addition, never a silent match.
-        // When either side is zero (unknown, e.g. pre-start-time files),
-        // identity falls back to PID-only with an explicit warning instead.
-        let counterpart = new.processes.iter().find(|p| p.pid == key.0);
-        match counterpart {
-            Some(other)
-                if key.1 != 0 && other.start_time_ticks != 0 && other.start_time_ticks != key.1 =>
-            {
-                warnings.push(format!(
-                    "pid {} reused (start time changed); reported as removed plus added",
-                    key.0
-                ));
-                removed.push(process_ref(old_process));
-            }
-            Some(_) if key.1 == 0 || counterpart.map(|p| p.start_time_ticks) == Some(0) => {
-                warnings.push(format!(
-                    "pid {} matched by PID only (start time unknown on a side)",
-                    key.0
-                ));
-                let other = counterpart.expect("PID-only fallback found its counterpart");
-                let delta = ProcessDelta {
-                    pid: key.0,
-                    name: other.name.clone(),
-                    rss_delta_bytes: delta_bytes(other.rss_bytes, old_process.rss_bytes),
-                    pss_delta_bytes: delta_bytes(other.pss_bytes, old_process.pss_bytes),
-                    private_delta_bytes: delta_bytes(
-                        other.private_bytes,
-                        old_process.private_bytes,
-                    ),
-                    swap_delta_bytes: delta_bytes(other.swap_bytes, old_process.swap_bytes),
-                };
-                if delta.rss_delta_bytes != 0
-                    && delta.rss_delta_bytes.unsigned_abs() >= options.min_delta_bytes
-                {
-                    changed.push(delta);
-                }
-            }
-            _ => {
-                removed.push(process_ref(old_process));
-            }
-        }
-    }
-    for key in new_keys.difference(&old_keys) {
-        // The removal side above already records reuse pairs, but the
-        // addition side is still needed for a complete picture. Pairs
-        // already emitted as PID-only fallback matches are skipped here.
-        let already_matched = old.processes.iter().any(|p| {
-            p.pid == key.0 && (p.start_time_ticks == 0 || key.1 == 0) && !old_keys.contains(key)
-        });
-        if !already_matched {
-            added.push(process_ref(new_index[key]));
-        }
-    }
-    for key in old_keys.intersection(&new_keys) {
-        let old_process = &old_index[key];
-        let new_process = &new_index[key];
-        if key.1 == 0 {
+    for (pid, (old_processes, new_processes)) in unmatched {
+        if let ([old_process], [new_process]) = (old_processes.as_slice(), new_processes.as_slice())
+            && (old_process.start_time_ticks == 0 || new_process.start_time_ticks == 0)
+        {
             warnings.push(format!(
-                "pid {} matched by PID only (start time unknown on both sides)",
-                key.0
+                "pid {pid} matched by PID only (start time unknown on a side)"
+            ));
+            changed.extend(process_delta(old_process, new_process, options));
+            continue;
+        }
+        if !old_processes.is_empty() && !new_processes.is_empty() {
+            let reason = if old_processes.len() == 1 && new_processes.len() == 1 {
+                "reused (start time changed)"
+            } else {
+                "has ambiguous process identities"
+            };
+            warnings.push(format!(
+                "pid {pid} {reason}; reported as removed plus added"
             ));
         }
-        let delta = ProcessDelta {
-            pid: key.0,
-            name: new_process.name.clone(),
-            rss_delta_bytes: delta_bytes(new_process.rss_bytes, old_process.rss_bytes),
-            pss_delta_bytes: delta_bytes(new_process.pss_bytes, old_process.pss_bytes),
-            private_delta_bytes: delta_bytes(new_process.private_bytes, old_process.private_bytes),
-            swap_delta_bytes: delta_bytes(new_process.swap_bytes, old_process.swap_bytes),
-        };
-        if delta.rss_delta_bytes != 0
-            && delta.rss_delta_bytes.unsigned_abs() >= options.min_delta_bytes
-        {
-            changed.push(delta);
-        }
+        removed.extend(old_processes.into_iter().map(process_ref));
+        added.extend(new_processes.into_iter().map(process_ref));
     }
 
     added.sort_by_key(|entry: &ProcessRef| entry.pid);
@@ -458,6 +439,34 @@ mod tests {
         assert_eq!(diff.changed.len(), 1);
         assert_eq!(diff.changed[0].rss_delta_bytes, 50);
         assert!(diff.warnings.iter().any(|w| w.contains("PID only")));
+    }
+
+    #[test]
+    fn unknown_identity_does_not_match_multiple_processes() {
+        let (old, new) = snapshots(
+            vec![process(7, 0, 10)],
+            vec![process(7, 1, 20), process(7, 2, 30)],
+        );
+        let diff = compare_snapshots(&old, &new, CompareOptions::default()).unwrap();
+        assert_eq!(diff.added.len(), 2);
+        assert_eq!(diff.removed.len(), 1);
+        assert!(diff.changed.is_empty());
+        assert!(
+            diff.warnings
+                .iter()
+                .any(|warning| warning.contains("ambiguous"))
+        );
+    }
+
+    #[test]
+    fn default_threshold_keeps_changes_outside_rss() {
+        let before = process(7, 1, 10);
+        let mut after = before.clone();
+        after.swap_bytes = 8;
+        let (old, new) = snapshots(vec![before], vec![after]);
+        let diff = compare_snapshots(&old, &new, CompareOptions::default()).unwrap();
+        assert_eq!(diff.changed.len(), 1);
+        assert_eq!(diff.changed[0].swap_delta_bytes, 8);
     }
 
     #[test]

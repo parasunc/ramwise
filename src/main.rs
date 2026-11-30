@@ -5,17 +5,21 @@
 
 mod analyzer;
 mod app;
+mod categories;
 mod collector;
 mod compare;
 mod history;
 mod process_control;
+mod process_view;
+mod tracer;
 mod ui;
 mod utils;
+mod vram;
 
 #[cfg(test)]
 mod test_support;
 
-use std::io::{self, stdout};
+use std::io::{self, Write, stdout};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -58,6 +62,29 @@ struct Args {
     /// Disable smaps collection (faster but less detailed)
     #[arg(long)]
     no_smaps: bool,
+
+    /// Opt-in allocation-tracing diagnostic: report eBPF backend
+    /// capabilities and exit. Never collects or fabricates trace data;
+    /// normal monitoring is unaffected.
+    #[arg(long, conflicts_with_all = ["once", "tiny", "export_json", "export_csv", "vram"])]
+    trace_alloc: bool,
+
+    /// Report GPU VRAM provider capabilities and exit. The core collector
+    /// never depends on drivers or vendor tools.
+    #[arg(long, conflicts_with_all = ["once", "tiny", "export_json", "export_csv"])]
+    vram: bool,
+
+    /// Show only processes with no shared memory
+    #[arg(long)]
+    only_private: bool,
+
+    /// Show only processes with some shared memory
+    #[arg(long, conflicts_with = "only_private")]
+    only_shared: bool,
+
+    /// Minimum process PSS to display (in MB)
+    #[arg(long, default_value = "0")]
+    min_pss: u64,
 
     /// Enable debug logging
     #[arg(short, long)]
@@ -103,9 +130,13 @@ struct Args {
     #[arg(long)]
     export_details: bool,
 
-    /// Compare two exported JSON snapshots and print the diff (standalone:
-    /// runs instead of any mode output).
-    #[arg(long, num_args = 2, value_names = ["OLD", "NEW"])]
+    /// Insert the capture timestamp before the output file extension.
+    #[arg(long)]
+    export_timestamped: bool,
+
+    /// Compare two exported JSON snapshots from the same host and boot.
+    #[arg(long, num_args = 2, value_names = ["OLD", "NEW"],
+        conflicts_with_all = ["once", "tiny", "export_json", "export_csv", "trace_alloc", "vram"])]
     compare: Option<Vec<std::path::PathBuf>>,
 
     /// Diff output format for --compare.
@@ -154,6 +185,9 @@ fn build_collector(args: &Args) -> Collector {
         .with_interval(Duration::from_millis(args.interval))
         .with_min_rss(args.min_rss.saturating_mul(1024 * 1024))
         .with_smaps(!args.no_smaps)
+        .with_regions(
+            args.export_details && (args.export_json.is_some() || args.export_csv.is_some()),
+        )
 }
 
 /// File exports requested on the command line. Any export implies a single
@@ -164,6 +198,7 @@ struct RequestedExports {
     csv: Option<std::path::PathBuf>,
     force: bool,
     details: bool,
+    timestamped: bool,
 }
 
 fn requested_exports(args: &Args) -> Option<RequestedExports> {
@@ -175,23 +210,119 @@ fn requested_exports(args: &Args) -> Option<RequestedExports> {
         csv: args.export_csv.clone(),
         force: args.force,
         details: args.export_details,
+        timestamped: args.export_timestamped,
     })
 }
 
 /// Write every requested export. File confirmations go to stderr so stdout
 /// stays pure data when a `-` target is used.
-fn run_exports(snapshot: &collector::MemorySnapshot, exports: &RequestedExports) -> Result<()> {
-    let export = snapshot.to_export();
-    if let Some(path) = &exports.json {
-        let text = collector::render_json(&export)?;
-        collector::write_target(path, &text, exports.force)?;
+fn run_exports(export: &collector::ExportSnapshot, exports: &RequestedExports) -> Result<()> {
+    let json_path = exports
+        .json
+        .as_ref()
+        .map(|path| export_path(path, export.captured_at_unix_ms, exports.timestamped))
+        .transpose()?;
+    let csv_path = exports
+        .csv
+        .as_ref()
+        .map(|path| export_path(path, export.captured_at_unix_ms, exports.timestamped))
+        .transpose()?;
+    if let (Some(json), Some(csv)) = (&json_path, &csv_path)
+        && same_export_target(json, csv)?
+    {
+        anyhow::bail!("JSON and CSV exports must use different paths");
+    }
+
+    fn same_export_target(left: &std::path::Path, right: &std::path::Path) -> Result<bool> {
+        if left.as_os_str() == "-" || right.as_os_str() == "-" {
+            return Ok(left.as_os_str() == right.as_os_str());
+        }
+        if left.exists() && right.exists() {
+            let left_metadata = std::fs::metadata(left)?;
+            let right_metadata = std::fs::metadata(right)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                return Ok(left_metadata.dev() == right_metadata.dev()
+                    && left_metadata.ino() == right_metadata.ino());
+            }
+            #[cfg(not(unix))]
+            {
+                return Ok(std::fs::canonicalize(left)? == std::fs::canonicalize(right)?);
+            }
+        }
+        let normalize = |path: &std::path::Path| -> Result<std::path::PathBuf> {
+            let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+            Ok(std::fs::canonicalize(parent)?
+                .join(path.file_name().context("export path must name a file")?))
+        };
+        Ok(normalize(left)? == normalize(right)?)
+    }
+    let has_stdout = [&json_path, &csv_path]
+        .into_iter()
+        .flatten()
+        .any(|path| path.as_os_str() == "-");
+    let has_file = [&json_path, &csv_path]
+        .into_iter()
+        .flatten()
+        .any(|path| path.as_os_str() != "-");
+    if has_stdout && has_file {
+        anyhow::bail!("stdout exports cannot be combined with file exports");
+    }
+    let json_text = json_path
+        .as_ref()
+        .map(|_| collector::render_json(export))
+        .transpose()?;
+    let csv_text = csv_path
+        .as_ref()
+        .map(|_| collector::render_csv(export, exports.details))
+        .transpose()?;
+    if !exports.force {
+        for path in [&json_path, &csv_path].into_iter().flatten() {
+            if path.as_os_str() != "-" && path.exists() {
+                anyhow::bail!("refusing to overwrite existing file {}", path.display());
+            }
+        }
+    } else {
+        for path in [&json_path, &csv_path].into_iter().flatten() {
+            if path.as_os_str() != "-" && path.exists() && !path.is_file() {
+                anyhow::bail!(
+                    "refusing to replace non-file export target {}",
+                    path.display()
+                );
+            }
+        }
+    }
+    let file_targets = [
+        json_path
+            .as_ref()
+            .zip(json_text.as_ref())
+            .filter(|(path, _)| path.as_os_str() != "-"),
+        csv_path
+            .as_ref()
+            .zip(csv_text.as_ref())
+            .filter(|(path, _)| path.as_os_str() != "-"),
+    ];
+    let file_targets: Vec<_> = file_targets.into_iter().flatten().collect();
+    collector::write_targets(
+        &file_targets
+            .iter()
+            .map(|(path, text)| (path.as_path(), text.as_str()))
+            .collect::<Vec<_>>(),
+        exports.force,
+    )?;
+    if let (Some(path), Some(text)) = (&json_path, &json_text) {
+        if path.as_os_str() == "-" {
+            collector::write_target(path, text, exports.force)?;
+        }
         if path.as_os_str() != "-" {
             eprintln!("exported JSON snapshot to {}", path.display());
         }
     }
-    if let Some(path) = &exports.csv {
-        let text = collector::render_csv(&export, exports.details)?;
-        collector::write_target(path, &text, exports.force)?;
+    if let (Some(path), Some(text)) = (&csv_path, &csv_text) {
+        if path.as_os_str() == "-" {
+            collector::write_target(path, text, exports.force)?;
+        }
         if path.as_os_str() != "-" {
             eprintln!("exported CSV snapshot to {}", path.display());
         }
@@ -199,31 +330,57 @@ fn run_exports(snapshot: &collector::MemorySnapshot, exports: &RequestedExports)
     Ok(())
 }
 
+fn export_path(
+    path: &std::path::Path,
+    timestamp: u64,
+    timestamped: bool,
+) -> Result<std::path::PathBuf> {
+    if !timestamped || path.as_os_str() == "-" {
+        return Ok(path.to_path_buf());
+    }
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let stem = path
+        .file_stem()
+        .context("timestamped export path must name a file")?
+        .to_string_lossy();
+    let extension = path.extension().map(|value| value.to_string_lossy());
+    let name = match extension {
+        Some(extension) => format!("{stem}-{timestamp}.{extension}"),
+        None => format!("{stem}-{timestamp}"),
+    };
+    Ok(parent.join(name))
+}
+
 /// Serialize one snapshot to the versioned export contract for `--once`.
 /// The payload is compact JSON on stdout; failures are `Err` so the process
 /// exits non-zero with the cause on stderr.
 fn snapshot_to_json(snapshot: &collector::MemorySnapshot) -> Result<String> {
-    let export = snapshot.to_export();
-    export
-        .validate()
-        .map_err(|message| anyhow::anyhow!("{message}"))?;
-    serde_json::to_string(&export).context("Failed to serialize snapshot")
+    collector::render_json(&snapshot.to_export())
 }
 
 /// Render the one-line status summary for `--tiny`.
 ///
-/// Provisional shape until the stable status-bar contract lands: used/total
-/// RAM, usage percent, and used/total swap. Pure and deterministic so golden
-/// tests pin it exactly.
+/// Stable contract: space-separated fields, locale-independent formatting
+/// (Rust `format!` never localizes numbers), no unbounded strings, fixed
+/// field order — `mem <used>/<total> <pct> <pressure> swap <used>/<total>`
+/// with an optional trailing `io <in>/<out>pg/s` swap-activity segment that
+/// appears only when sample-to-sample rates are known. Pure and
+/// deterministic: the same snapshot always renders the same line.
 fn render_tiny_line(system: &collector::SystemMemory) -> String {
-    format!(
-        "mem {}/{} {} swap {}/{}",
+    let level = analyzer::classify(system, &analyzer::PressureThresholds::default());
+    let mut line = format!(
+        "mem {}/{} {} {} swap {}/{}",
         utils::format_bytes(system.used()),
         utils::format_bytes(system.total),
         utils::format_percent(system.usage_percent()),
+        level.label(),
         utils::format_bytes(system.swap_used),
         utils::format_bytes(system.swap_total),
-    )
+    );
+    if let (Some(in_rate), Some(out_rate)) = (system.swap_in_rate, system.swap_out_rate) {
+        line.push_str(&format!(" io {in_rate:.1}/{out_rate:.1}pg/s"));
+    }
+    line
 }
 
 #[tokio::main]
@@ -237,6 +394,20 @@ async fn main() -> Result<()> {
             .with_env_filter("ramwise=debug")
             .with_writer(io::stderr)
             .init();
+    }
+
+    // Allocation-tracing diagnostic is standalone: report capabilities
+    // and exit without touching collection or the terminal.
+    if args.trace_alloc {
+        let capabilities = tracer::detect_capabilities(&tracer::DetectionRoots::default());
+        write_stdout_line(&capabilities.report())?;
+        return Ok(());
+    }
+
+    // VRAM capability diagnostic is standalone.
+    if args.vram {
+        write_stdout_line(&vram::report(std::env::var_os("PATH")))?;
+        return Ok(());
     }
 
     // Snapshot comparison is standalone: it never enters the TUI or the
@@ -254,6 +425,9 @@ async fn main() -> Result<()> {
         return run_tui(&args).await;
     }
     check_stdout_payloads(&args)?;
+    if mode == ExecutionMode::TinyWatch {
+        return run_tiny_watch(&args).await;
+    }
     if args.export_details && args.no_smaps {
         eprintln!(
             "warning: --export-details has no effect with --no-smaps (region detail unavailable)"
@@ -261,28 +435,29 @@ async fn main() -> Result<()> {
     }
     // Single-shot data path. Requesting an export implies one collection
     // like --once; --tiny additionally prints the status line.
-    let collector = build_collector(&args);
+    let mut collector = build_collector(&args);
     let snapshot = collector.collect_snapshot()?;
+    let export = snapshot.to_export();
     if let Some(exports) = &exports {
-        run_exports(&snapshot, exports)?;
+        run_exports(&export, exports)?;
     }
     match mode {
         ExecutionMode::Tui => Ok(()),
         ExecutionMode::Once => {
             // Explicit --once always prints; bare --export-* writes files only.
-            println!("{}", snapshot_to_json(&snapshot)?);
+            write_stdout_line(&collector::render_json(&export)?)?;
             Ok(())
         }
         ExecutionMode::TinyOnce => {
             // Explicit --once composes: JSON payload first (pipelines read
             // it with head -1), then the status line.
-            if args.once {
-                println!("{}", snapshot_to_json(&snapshot)?);
+            if args.once && !write_stdout_line(&snapshot_to_json(&snapshot)?)? {
+                return Ok(());
             }
-            println!("{}", render_tiny_line(&snapshot.system));
+            write_stdout_line(&render_tiny_line(&snapshot.system))?;
             Ok(())
         }
-        ExecutionMode::TinyWatch => run_tiny_watch(&args).await,
+        ExecutionMode::TinyWatch => unreachable!("watch mode returned before single collection"),
     }
 }
 
@@ -301,11 +476,12 @@ fn run_compare(
     };
     let diff = compare::compare_snapshots(&old, &new, options)
         .map_err(|error| anyhow::anyhow!("{error}"))?;
-    match format {
-        CompareFormat::Human => print!("{}", compare::render_human(&diff)),
-        CompareFormat::Json => println!("{}", compare::render_json(&diff)?),
-        CompareFormat::Csv => print!("{}", compare::render_csv(&diff)),
-    }
+    let output = match format {
+        CompareFormat::Human => compare::render_human(&diff),
+        CompareFormat::Json => format!("{}\n", compare::render_json(&diff)?),
+        CompareFormat::Csv => compare::render_csv(&diff),
+    };
+    write_stdout(format_args!("{output}"))?;
     Ok(())
 }
 
@@ -338,47 +514,85 @@ fn check_stdout_payloads(args: &Args) -> Result<()> {
     Ok(())
 }
 
+/// Write one line to stdout without panicking when a downstream consumer exits.
+/// Broken pipes are reported as a clean termination for CLI pipelines.
+fn write_stdout_line(line: &str) -> Result<bool> {
+    write_stdout(format_args!("{line}\n"))
+}
+
+fn write_stdout(output: std::fmt::Arguments<'_>) -> Result<bool> {
+    match io::stdout().lock().write_fmt(output) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(false),
+        Err(error) => Err(error).context("Failed to write stdout"),
+    }
+}
+
 /// Flush stdout so piped consumers see each line immediately.
-fn flush_stdout() -> Result<()> {
-    use std::io::Write as _;
-    io::stdout().flush().context("Failed to flush stdout")
+fn flush_stdout() -> Result<bool> {
+    match io::stdout().flush() {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(false),
+        Err(error) => Err(error).context("Failed to flush stdout"),
+    }
 }
 
 /// Print the tiny line every interval until interrupted (SIGINT or
 /// SIGTERM). A clean interrupt ends with exit 0; a collection failure ends
 /// non-zero with the cause on stderr.
+#[cfg(unix)]
 async fn run_tiny_watch(args: &Args) -> Result<()> {
-    let collector = build_collector(args);
+    let mut collector = build_collector(args);
     let mut ticker = tokio::time::interval(Duration::from_millis(args.interval));
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .context("Failed to register SIGINT handler")?;
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .context("Failed to register SIGTERM handler")?;
     loop {
         tokio::select! {
             _ = ticker.tick() => {
                 let snapshot = collector.collect_snapshot()?;
-                println!("{}", render_tiny_line(&snapshot.system));
-                flush_stdout()?;
+                if !write_stdout_line(&render_tiny_line(&snapshot.system))? {
+                    return Ok(());
+                }
+                if !flush_stdout()? {
+                    return Ok(());
+                }
             }
-            result = tokio::signal::ctrl_c() => {
-                result.context("Failed to listen for interrupt")?;
+            _ = interrupt.recv() => {
                 return Ok(());
             }
-            _ = terminate_signal() => {
+            _ = terminate.recv() => {
                 return Ok(());
             }
         }
     }
 }
 
-/// SIGTERM waiter; pending forever off unix (Linux-only binary, but the
-/// gate keeps cross-compilation honest).
-async fn terminate_signal() {
-    #[cfg(unix)]
-    if let Ok(mut terminate) =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-    {
-        terminate.recv().await;
+/// Keep watch mode available on platforms without Unix signal streams.
+#[cfg(not(unix))]
+async fn run_tiny_watch(args: &Args) -> Result<()> {
+    let mut collector = build_collector(args);
+    let mut ticker = tokio::time::interval(Duration::from_millis(args.interval));
+    let interrupt = tokio::signal::ctrl_c();
+    tokio::pin!(interrupt);
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {
+                let snapshot = collector.collect_snapshot()?;
+                if !write_stdout_line(&render_tiny_line(&snapshot.system))? {
+                    return Ok(());
+                }
+                if !flush_stdout()? {
+                    return Ok(());
+                }
+            }
+            result = &mut interrupt => {
+                result.context("Failed to listen for interrupt")?;
+                return Ok(());
+            }
+        }
     }
-    #[cfg(not(unix))]
-    std::future::pending::<()>().await;
 }
 
 async fn run_tui(args: &Args) -> Result<()> {
@@ -392,6 +606,11 @@ async fn run_tui(args: &Args) -> Result<()> {
 
     // Create app
     let mut app = App::new(&args.theme);
+    app.process_list_state.filter = process_view::ProcessFilter {
+        only_private: args.only_private,
+        only_shared: args.only_shared,
+        min_pss_bytes: args.min_pss.saturating_mul(1024 * 1024),
+    };
 
     // Create collector
     let collector = build_collector(args);
@@ -457,7 +676,8 @@ async fn run_app(
                 let theme = app.theme.clone();
 
                 let process_list = ProcessListWidget::new(&processes, &theme, total_mem)
-                    .focused(focus == Focus::ProcessList);
+                    .focused(focus == Focus::ProcessList)
+                    .tree_mode(app.process_list_state.tree_mode);
 
                 frame.render_stateful_widget(
                     process_list,
@@ -486,6 +706,10 @@ async fn run_app(
             // Insights panel
             let insights = InsightsPanelWidget::new(app.analyzer.insights(), &app.theme)
                 .focused(app.focus == Focus::InsightsPanel);
+            let insights = match &app.snapshot {
+                Some(snapshot) => insights.pressure(&snapshot.system),
+                None => insights,
+            };
             frame.render_widget(insights, areas.bottom);
 
             // Help overlay
@@ -552,6 +776,8 @@ fn render_help_overlay(frame: &mut ratatui::Frame, theme: &ui::Theme) {
 
   Process List:
     s            Cycle sort mode
+    f / F        Cycle memory filter / PSS floor
+    t            Toggle process tree
     g            Go to top
     G            Go to bottom
     x            Send SIGTERM
@@ -659,6 +885,11 @@ mod tests {
             no_smaps: false,
             debug: false,
             theme: "dark".into(),
+            vram: false,
+            trace_alloc: false,
+            only_private: false,
+            only_shared: false,
+            min_pss: 0,
             tiny,
             once,
             watch,
@@ -666,6 +897,7 @@ mod tests {
             export_csv: None,
             force: false,
             export_details: false,
+            export_timestamped: false,
             compare: None,
             compare_format: CompareFormat::Human,
             compare_min_delta_mb: 0,
@@ -721,12 +953,12 @@ mod tests {
             min_rss: 1_000_000,
             ..args_with(false, true, false)
         };
-        let collector = build_collector(&filtered);
+        let mut collector = build_collector(&filtered);
         let snapshot = collector.collect_snapshot().unwrap();
         assert!(snapshot.processes.is_empty());
 
         let plain = args_with(false, true, false);
-        let collector = build_collector(&plain);
+        let mut collector = build_collector(&plain);
         assert!(collector.collect_snapshot().is_ok());
 
         // --no-smaps disables detailed PSS/USS collection end to end.
@@ -735,7 +967,7 @@ mod tests {
             min_rss: 0,
             ..args_with(false, true, false)
         };
-        let collector = build_collector(&bare);
+        let mut collector = build_collector(&bare);
         let snapshot = collector.collect_snapshot().unwrap();
         assert!(
             snapshot.processes.iter().all(|p| p.pss == 0 && p.uss == 0),
@@ -745,8 +977,32 @@ mod tests {
 
     #[test]
     fn tiny_line_is_pinned_by_a_golden_fixture() {
+        // Pinned against default thresholds: if PressureThresholds changes,
+        // this golden must be consciously re-pinned.
         let line = render_tiny_line(&test_support::system_memory());
-        assert_eq!(line, "mem 8.0G/16.0G 50.0% swap 512.0M/4.0G");
+        assert_eq!(line, "mem 8.0G/16.0G 50.0% stable swap 512.0M/4.0G");
+    }
+
+    #[test]
+    fn tiny_line_appends_swap_activity_only_when_known() {
+        let mut system = test_support::system_memory();
+        system.swap_in_rate = Some(10.0);
+        system.swap_out_rate = Some(20.0);
+        assert_eq!(
+            render_tiny_line(&system),
+            "mem 8.0G/16.0G 50.0% stable swap 512.0M/4.0G io 10.0/20.0pg/s"
+        );
+        system.swap_in_rate = None;
+        assert!(!render_tiny_line(&system).contains("io "));
+        system.swap_in_rate = Some(10.0);
+        system.swap_out_rate = None;
+        assert!(!render_tiny_line(&system).contains("io "));
+    }
+
+    #[test]
+    fn tiny_line_marks_unknown_pressure_explicitly() {
+        let line = render_tiny_line(&collector::SystemMemory::default());
+        assert_eq!(line, "mem 0B/0B 0.00% unknown swap 0B/0B");
     }
 
     #[test]
@@ -776,6 +1032,7 @@ mod tests {
                 csv: Some(std::path::PathBuf::from("-")),
                 force: true,
                 details: true,
+                timestamped: false,
             })
         );
     }

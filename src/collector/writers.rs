@@ -16,9 +16,10 @@
 //! stdout (used by `--once`-style pipelines); nothing else is created.
 
 use std::fmt::Write as _;
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 
@@ -70,10 +71,103 @@ pub fn render_csv(snapshot: &ExportSnapshot, include_details: bool) -> Result<St
     )
     .unwrap();
     for (field, value) in [
-        ("total_bytes", system.total_bytes),
-        ("available_bytes", system.available_bytes),
-        ("swap_total_bytes", system.swap_total_bytes),
-        ("swap_used_bytes", system.swap_used_bytes),
+        ("collector_name", snapshot.collector.name.clone()),
+        ("collector_version", snapshot.collector.version.clone()),
+        ("collector_platform", snapshot.collector.platform.clone()),
+        ("collector_host", snapshot.collector.host.clone()),
+        ("total_processes", snapshot.total_processes.to_string()),
+        ("running_processes", snapshot.running_processes.to_string()),
+    ] {
+        writeln!(out, "# {field}={value}").unwrap();
+    }
+    for (capability, status) in &snapshot.capabilities {
+        writeln!(out, "# capability_{capability}={status:?}").unwrap();
+    }
+    for (field, value) in [
+        ("total_bytes", serde_json::to_string(&system.total_bytes)?),
+        (
+            "available_bytes",
+            serde_json::to_string(&system.available_bytes)?,
+        ),
+        ("free_bytes", serde_json::to_string(&system.free_bytes)?),
+        (
+            "buffers_bytes",
+            serde_json::to_string(&system.buffers_bytes)?,
+        ),
+        ("cached_bytes", serde_json::to_string(&system.cached_bytes)?),
+        (
+            "swap_total_bytes",
+            serde_json::to_string(&system.swap_total_bytes)?,
+        ),
+        (
+            "swap_used_bytes",
+            serde_json::to_string(&system.swap_used_bytes)?,
+        ),
+        (
+            "swap_in_pages",
+            serde_json::to_string(&system.swap_in_pages)?,
+        ),
+        (
+            "swap_out_pages",
+            serde_json::to_string(&system.swap_out_pages)?,
+        ),
+        (
+            "swap_in_rate_per_sec",
+            serde_json::to_string(&system.swap_in_rate_per_sec)?,
+        ),
+        (
+            "swap_out_rate_per_sec",
+            serde_json::to_string(&system.swap_out_rate_per_sec)?,
+        ),
+        ("slab_bytes", serde_json::to_string(&system.slab_bytes)?),
+        (
+            "slab_reclaimable_bytes",
+            serde_json::to_string(&system.slab_reclaimable_bytes)?,
+        ),
+        (
+            "slab_unreclaimable_bytes",
+            serde_json::to_string(&system.slab_unreclaimable_bytes)?,
+        ),
+        (
+            "kernel_stack_bytes",
+            serde_json::to_string(&system.kernel_stack_bytes)?,
+        ),
+        (
+            "pressure_some_avg10",
+            serde_json::to_string(&system.pressure_some_avg10)?,
+        ),
+        (
+            "pressure_some_avg60",
+            serde_json::to_string(&system.pressure_some_avg60)?,
+        ),
+        (
+            "pressure_some_avg300",
+            serde_json::to_string(&system.pressure_some_avg300)?,
+        ),
+        (
+            "pressure_full_avg10",
+            serde_json::to_string(&system.pressure_full_avg10)?,
+        ),
+        (
+            "pressure_full_avg60",
+            serde_json::to_string(&system.pressure_full_avg60)?,
+        ),
+        (
+            "pressure_full_avg300",
+            serde_json::to_string(&system.pressure_full_avg300)?,
+        ),
+        ("shared_bytes", serde_json::to_string(&system.shared_bytes)?),
+        ("active_bytes", serde_json::to_string(&system.active_bytes)?),
+        (
+            "inactive_bytes",
+            serde_json::to_string(&system.inactive_bytes)?,
+        ),
+        ("dirty_bytes", serde_json::to_string(&system.dirty_bytes)?),
+        (
+            "writeback_bytes",
+            serde_json::to_string(&system.writeback_bytes)?,
+        ),
+        ("mapped_bytes", serde_json::to_string(&system.mapped_bytes)?),
     ] {
         writeln!(out, "# system_{field}={value}").unwrap();
     }
@@ -132,11 +226,9 @@ fn escape_csv(field: &str) -> String {
 /// Write `contents` to `path`, refusing to overwrite unless `force`.
 /// A path of `-` writes to stdout instead of touching the filesystem.
 ///
-/// Overwrite refusal is atomic: without `force` the file is created with
-/// `create_new`, so a pre-existing file (or a symlink planted between a
-/// check and the write) fails instead of being clobbered. With `force`
-/// the file is truncated as requested. Symlinks themselves always resolve
-/// — never point an export at a link you do not trust.
+/// Writes use a same-directory temporary file and a final link/rename, so
+/// readers never observe a partial snapshot. Without `force`, the final link
+/// is created atomically and fails when the destination already exists.
 pub fn write_target(path: &Path, contents: &str, force: bool) -> Result<()> {
     if path.as_os_str() == "-" {
         let mut stdout = io::stdout().lock();
@@ -146,29 +238,195 @@ pub fn write_target(path: &Path, contents: &str, force: bool) -> Result<()> {
         stdout.flush().context("failed to flush stdout")?;
         return Ok(());
     }
-    let mut options = OpenOptions::new();
-    options.write(true);
-    if force {
-        options.create(true).truncate(true);
-    } else {
-        // Atomic: fails when the path already exists, no check-then-act race.
-        options.create_new(true);
+    let temp_path = stage_target(path, contents, "ramwise")?;
+
+    let result = (|| -> Result<()> {
+        if force {
+            fs::rename(&temp_path, path)
+                .with_context(|| format!("failed to replace {}", path.display()))?;
+        } else {
+            match fs::hard_link(&temp_path, path) {
+                Ok(()) => fs::remove_file(&temp_path)
+                    .with_context(|| format!("failed to remove {}", temp_path.display()))?,
+                Err(_error) if path.exists() => {
+                    anyhow::bail!("refusing to overwrite existing file {}", path.display())
+                }
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("failed to create {}", path.display()));
+                }
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
     }
-    let mut file = match options.open(path) {
-        Ok(file) => file,
-        // create_new failed because the file exists: keep the clear refusal
-        // message instead of leaking the OS error.
-        Err(_) if !force && path.exists() => {
-            anyhow::bail!("refusing to overwrite existing file {}", path.display())
+    result
+}
+
+fn stage_target(path: &Path, contents: &str, suffix: &str) -> Result<std::path::PathBuf> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .context("export path must name a file")?
+        .to_string_lossy();
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let temp_path = parent.join(format!(
+        ".{name}.{suffix}-{pid}-{nonce}.tmp",
+        pid = std::process::id()
+    ));
+    let result = (|| -> Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+            .with_context(|| format!("failed to open temporary export {}", temp_path.display()))?;
+        file.write_all(contents.as_bytes())
+            .with_context(|| format!("failed to write {}", path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("failed to sync {}", path.display()))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = remove_if_exists(&temp_path);
+    }
+    result?;
+    Ok(temp_path)
+}
+
+fn remove_if_exists(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Write multiple filesystem targets as one transaction. Temporary files are
+/// fully synced before any destination is changed; a failed commit restores
+/// every destination already touched by this call.
+pub fn write_targets(targets: &[(&Path, &str)], force: bool) -> Result<()> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+
+    let mut staged: Vec<(std::path::PathBuf, &Path)> = Vec::with_capacity(targets.len());
+    for (path, contents) in targets {
+        let temp_path = match stage_target(path, contents, "ramwise-stage") {
+            Ok(temp_path) => temp_path,
+            Err(error) => {
+                for (staged_path, _) in &staged {
+                    let _ = fs::remove_file(staged_path);
+                }
+                return Err(error);
+            }
+        };
+        if !temp_path.exists() {
+            for (staged_path, _) in &staged {
+                let _ = fs::remove_file(staged_path);
+            }
+            anyhow::bail!("staged export disappeared before commit");
         }
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("failed to open {} for writing", path.display()));
+        staged.push((temp_path, *path));
+    }
+
+    let mut committed = Vec::with_capacity(staged.len());
+    let mut backups: Vec<(std::path::PathBuf, std::path::PathBuf)> =
+        Vec::with_capacity(staged.len());
+    let commit_result = (|| -> Result<()> {
+        for (temp_path, path) in &staged {
+            let backup = if force && path.exists() {
+                if !path.is_file() {
+                    anyhow::bail!(
+                        "refusing to replace non-file export target {}",
+                        path.display()
+                    );
+                }
+                let backup = path.with_file_name(format!(
+                    ".{}.ramwise-backup-{}-{}-{}",
+                    path.file_name().unwrap().to_string_lossy(),
+                    std::process::id(),
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0, |duration| duration.as_nanos()),
+                    backups.len()
+                ));
+                fs::hard_link(path, &backup).with_context(|| {
+                    format!("failed to create exclusive backup for {}", path.display())
+                })?;
+                backups.push((path.to_path_buf(), backup.clone()));
+                Some(backup)
+            } else {
+                None
+            };
+            if force {
+                if let Err(error) = fs::rename(temp_path, path) {
+                    if let Some(backup) = backup {
+                        let _ = restore_backup(path, &backup);
+                    }
+                    return Err(error)
+                        .with_context(|| format!("failed to commit {}", path.display()));
+                }
+            } else {
+                fs::hard_link(temp_path, path)
+                    .with_context(|| format!("failed to create {}", path.display()))?;
+            }
+            committed.push((path.to_path_buf(), backup));
+            if !force {
+                fs::remove_file(temp_path)
+                    .with_context(|| format!("failed to remove {}", temp_path.display()))?;
+            }
         }
-    };
-    file.write_all(contents.as_bytes())
-        .with_context(|| format!("failed to write {}", path.display()))?;
+        Ok(())
+    })();
+
+    if let Err(error) = commit_result {
+        let mut rollback_error = None;
+        for (path, backup) in committed.into_iter().rev() {
+            if let Err(rollback) = remove_if_exists(&path) {
+                rollback_error = Some(anyhow::anyhow!(
+                    "failed to remove committed {}: {rollback}",
+                    path.display()
+                ));
+            }
+            if let Some(backup) = backup
+                && let Err(rollback) = restore_backup(&path, &backup)
+            {
+                rollback_error = Some(anyhow::anyhow!(
+                    "failed to restore {}: {rollback}",
+                    path.display()
+                ));
+            }
+        }
+        for (temp_path, _) in &staged {
+            if let Err(rollback) = remove_if_exists(temp_path) {
+                rollback_error = Some(anyhow::anyhow!(
+                    "failed to remove staged export {}: {rollback}",
+                    temp_path.display()
+                ));
+            }
+        }
+        if let Some(rollback_error) = rollback_error {
+            return Err(error).context(format!(
+                "coordinated export rollback failed: {rollback_error}"
+            ));
+        }
+
+        return Err(error);
+    }
+    for (_, backup) in backups {
+        fs::remove_file(&backup)
+            .with_context(|| format!("failed to remove backup {}", backup.display()))?;
+    }
     Ok(())
+}
+
+fn restore_backup(path: &Path, backup: &Path) -> io::Result<()> {
+    fs::hard_link(backup, path)?;
+    fs::remove_file(backup)
 }
 
 #[cfg(test)]
@@ -214,6 +472,45 @@ mod tests {
         assert!(lines.any(|line| line.starts_with("# system_total_bytes=")));
         let header = csv.lines().find(|line| !line.starts_with('#')).unwrap();
         assert_eq!(header, CSV_COLUMNS.join(","));
+    }
+
+    #[test]
+    fn csv_includes_all_system_fields() {
+        let csv = render_csv(&snapshot_with_process(), false).unwrap();
+        for field in [
+            "total_bytes",
+            "available_bytes",
+            "free_bytes",
+            "buffers_bytes",
+            "cached_bytes",
+            "swap_total_bytes",
+            "swap_used_bytes",
+            "swap_in_pages",
+            "swap_out_pages",
+            "swap_in_rate_per_sec",
+            "swap_out_rate_per_sec",
+            "slab_bytes",
+            "slab_reclaimable_bytes",
+            "slab_unreclaimable_bytes",
+            "kernel_stack_bytes",
+            "pressure_some_avg10",
+            "pressure_some_avg60",
+            "pressure_some_avg300",
+            "pressure_full_avg10",
+            "pressure_full_avg60",
+            "pressure_full_avg300",
+            "shared_bytes",
+            "active_bytes",
+            "inactive_bytes",
+            "dirty_bytes",
+            "writeback_bytes",
+            "mapped_bytes",
+        ] {
+            assert!(
+                csv.contains(&format!("# system_{field}=")),
+                "missing {field}"
+            );
+        }
     }
 
     #[test]
