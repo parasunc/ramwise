@@ -15,7 +15,7 @@ mod utils;
 #[cfg(test)]
 mod test_support;
 
-use std::io::{self, stdout};
+use std::io::{self, Write, stdout};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -345,6 +345,9 @@ async fn main() -> Result<()> {
         return run_tui(&args).await;
     }
     check_stdout_payloads(&args)?;
+    if mode == ExecutionMode::TinyWatch {
+        return run_tiny_watch(&args).await;
+    }
     if args.export_details && args.no_smaps {
         eprintln!(
             "warning: --export-details has no effect with --no-smaps (region detail unavailable)"
@@ -362,19 +365,19 @@ async fn main() -> Result<()> {
         ExecutionMode::Tui => Ok(()),
         ExecutionMode::Once => {
             // Explicit --once always prints; bare --export-* writes files only.
-            println!("{}", collector::render_json(&export)?);
+            write_stdout_line(&collector::render_json(&export)?)?;
             Ok(())
         }
         ExecutionMode::TinyOnce => {
             // Explicit --once composes: JSON payload first (pipelines read
             // it with head -1), then the status line.
-            if args.once {
-                println!("{}", snapshot_to_json(&snapshot)?);
+            if args.once && !write_stdout_line(&snapshot_to_json(&snapshot)?)? {
+                return Ok(());
             }
-            println!("{}", render_tiny_line(&snapshot.system));
+            write_stdout_line(&render_tiny_line(&snapshot.system))?;
             Ok(())
         }
-        ExecutionMode::TinyWatch => run_tiny_watch(&args).await,
+        ExecutionMode::TinyWatch => unreachable!("watch mode returned before single collection"),
     }
 }
 
@@ -407,47 +410,82 @@ fn check_stdout_payloads(args: &Args) -> Result<()> {
     Ok(())
 }
 
+/// Write one line to stdout without panicking when a downstream consumer exits.
+/// Broken pipes are reported as a clean termination for CLI pipelines.
+fn write_stdout_line(line: &str) -> Result<bool> {
+    let mut stdout = io::stdout().lock();
+    match writeln!(stdout, "{line}") {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(false),
+        Err(error) => Err(error).context("Failed to write stdout"),
+    }
+}
+
 /// Flush stdout so piped consumers see each line immediately.
-fn flush_stdout() -> Result<()> {
-    use std::io::Write as _;
-    io::stdout().flush().context("Failed to flush stdout")
+fn flush_stdout() -> Result<bool> {
+    match io::stdout().flush() {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(false),
+        Err(error) => Err(error).context("Failed to flush stdout"),
+    }
 }
 
 /// Print the tiny line every interval until interrupted (SIGINT or
 /// SIGTERM). A clean interrupt ends with exit 0; a collection failure ends
 /// non-zero with the cause on stderr.
+#[cfg(unix)]
 async fn run_tiny_watch(args: &Args) -> Result<()> {
     let mut collector = build_collector(args);
     let mut ticker = tokio::time::interval(Duration::from_millis(args.interval));
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .context("Failed to register SIGINT handler")?;
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .context("Failed to register SIGTERM handler")?;
     loop {
         tokio::select! {
             _ = ticker.tick() => {
                 let snapshot = collector.collect_snapshot()?;
-                println!("{}", render_tiny_line(&snapshot.system));
-                flush_stdout()?;
+                if !write_stdout_line(&render_tiny_line(&snapshot.system))? {
+                    return Ok(());
+                }
+                if !flush_stdout()? {
+                    return Ok(());
+                }
             }
-            result = tokio::signal::ctrl_c() => {
-                result.context("Failed to listen for interrupt")?;
+            _ = interrupt.recv() => {
                 return Ok(());
             }
-            _ = terminate_signal() => {
+            _ = terminate.recv() => {
                 return Ok(());
             }
         }
     }
 }
 
-/// SIGTERM waiter; pending forever off unix (Linux-only binary, but the
-/// gate keeps cross-compilation honest).
-async fn terminate_signal() {
-    #[cfg(unix)]
-    if let Ok(mut terminate) =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-    {
-        terminate.recv().await;
+/// Keep watch mode available on platforms without Unix signal streams.
+#[cfg(not(unix))]
+async fn run_tiny_watch(args: &Args) -> Result<()> {
+    let mut collector = build_collector(args);
+    let mut ticker = tokio::time::interval(Duration::from_millis(args.interval));
+    let interrupt = tokio::signal::ctrl_c();
+    tokio::pin!(interrupt);
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {
+                let snapshot = collector.collect_snapshot()?;
+                if !write_stdout_line(&render_tiny_line(&snapshot.system))? {
+                    return Ok(());
+                }
+                if !flush_stdout()? {
+                    return Ok(());
+                }
+            }
+            result = &mut interrupt => {
+                result.context("Failed to listen for interrupt")?;
+                return Ok(());
+            }
+        }
     }
-    #[cfg(not(unix))]
-    std::future::pending::<()>().await;
 }
 
 async fn run_tui(args: &Args) -> Result<()> {
