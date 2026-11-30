@@ -1,12 +1,12 @@
 [package]
 name = "ramwise"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Intelligent RAM usage visualizer for Arch Linux"
 license = "MIT"
 authors = ["Paras Sharma <parascodes247@gmail.com>", "ramwise contributors"]
-repository = "https://github.com/Duckaet/ramwise"
-homepage = "https://github.com/Duckaet/ramwise"
+repository = "https://github.com/parasunc/ramwise"
+homepage = "https://github.com/parasunc/ramwise"
 keywords = ["memory", "ram", "monitor", "tui", "linux"]
 categories = ["command-line-utilities", "development-tools::profiling"]
 
